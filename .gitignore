@@ -1,0 +1,7 @@
+# Rust build artifacts
+tinyasr-engine/target/
+
+# Temporary files
+*.old
+*.tmp
+*.part

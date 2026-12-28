@@ -7,6 +7,7 @@ A collection of custom [Windhawk](https://windhawk.net/) mods for Windows.
 | Mod | ID | Version | Target Process | Description | Source |
 | --- | -- | ------- | -------------- | ----------- | ------ |
 | Windows Dynamic Island | `dynamic-island` | `1.0.0` | `explorer.exe` | Minimal, sleek Dynamic Island overlay with Clock (Home), Music Player, Todo List, Daily Musts, Focus Timer, and Reminders. | [dynamic-island.wh.cpp](./dynamic-island.wh.cpp) |
+| TinyASR Voice to Text | `tinyasr-voice` | `1.0.0` | `explorer.exe` | On-device real-time voice-to-text dictation powered by Telegram's `tinyasr` (~33.7 MiB local models), customizable shortcut (default `Win+Alt`), and animated Direct2D overlay. | [tinyasr-voice.wh.cpp](./tinyasr-voice.wh.cpp) |
 
 ## Installation
 
