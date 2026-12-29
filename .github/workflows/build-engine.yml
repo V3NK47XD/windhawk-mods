@@ -1,0 +1,50 @@
+name: Build TinyASR Engine
+
+on:
+  push:
+    tags:
+      - 'engine-v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Build tinyasr-engine (release)
+        run: cargo build --release --manifest-path tinyasr-engine/Cargo.toml
+
+      - name: Compute SHA-256
+        shell: pwsh
+        run: |
+          $exe = "tinyasr-engine/target/release/tinyasr-engine.exe"
+          $hash = (Get-FileHash -Algorithm SHA256 $exe).Hash.ToLower()
+          "$hash  tinyasr-engine.exe" | Set-Content -Path "tinyasr-engine/target/release/tinyasr-engine.exe.sha256"
+          Write-Host "SHA256: $hash"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}" } else { "engine-v1.0.0" }
+          gh release view $tag 2>$null
+          if ($LASTEXITCODE -ne 0) {
+            gh release create $tag `
+              "tinyasr-engine/target/release/tinyasr-engine.exe" `
+              "tinyasr-engine/target/release/tinyasr-engine.exe.sha256" `
+              --title "TinyASR Engine ($tag)" `
+              --notes "Prebuilt Windows x64 companion binary for the TinyASR Voice to Text Windhawk mod. Model weights (~33.7 MiB) are auto-downloaded locally by the engine on first run." `
+              --latest
+          } else {
+            gh release upload $tag `
+              "tinyasr-engine/target/release/tinyasr-engine.exe" `
+              "tinyasr-engine/target/release/tinyasr-engine.exe.sha256" `
+              --clobber
+          }

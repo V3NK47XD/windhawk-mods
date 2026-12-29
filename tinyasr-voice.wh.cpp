@@ -5,7 +5,7 @@
 // @version         1.0.0
 // @author          TinyASR Voice
 // @include         explorer.exe
-// @compilerOptions -ld2d1 -ldwrite -lole32 -luser32 -lgdi32 -lshcore -lshlwapi -lwinmm -ldwmapi
+// @compilerOptions -ld2d1 -ldwrite -lole32 -luser32 -lgdi32 -lshcore -lshlwapi -lwinmm -ldwmapi -lshell32
 // @license         GPL-3.0-or-later
 // ==/WindhawkMod==
 
@@ -18,15 +18,18 @@ powered by [dkaraush/tinyasr](https://github.com/dkaraush/tinyasr) (quantized IN
 Zipformer2 + Silero VAD + end-of-turn detection).
 
 ## Features
-- **Local ~32–39 MiB models** auto-downloaded on first run (default: `en-ru-uk`,
-  31.9 MiB + 1.85 MiB Silero VAD = **33.7 MiB** total).
+- **Zero-setup fresh-install bootstrap:** Automatically downloads both
+  `tinyasr-engine.exe` (~1.3 MB) from GitHub Releases and the selected local
+  model (~32–39 MiB, default: `en-ru-uk` + Silero VAD = **33.7 MiB** total)
+  from HuggingFace (with GitHub fallback) on first launch.
 - **Customizable global shortcut** (default: **`Win + Alt`** / `super+alt`).
   Supports modifier-only chords (`super+alt`, `ctrl+shift`, ...) as well as
   standard hotkeys (`ctrl+shift+space`, `win+alt+v`, `f9`, ...).
-- **Animated flat floating pill overlay** (Direct2D + DirectWrite, 120 FPS
-  high-precision fluid bloom appear/collapse animations, 7-bar reactive voice
-  waveform when talking, subtle orbiting border light sweep when silent, live
-  transcript preview, download progress bar, never steals focus).
+- **2-part pitch-black flat UI** (Direct2D + DirectWrite, 120 FPS fluid
+  off-screen slide + rotation animations, big NCS-style rotating FFT circular
+  visualizer ball with 4-way reactive interior waves, collapsible horizontal
+  words-only strip, top-left mic switcher, top-right close button, draggable
+  with auto-reset on reopen, never steals focus).
 - **Default + per-session microphone switcher** (set a default input device in
   settings by name or index, or click the small mic button right on the
   overlay to hot-switch input devices for the current transcription alone).
@@ -78,12 +81,12 @@ Zipformer2 + Silero VAD + end-of-turn detection).
 - language: "en"
   $name: Language Code
   $description: Single language code inside the selected model (e.g. en, ru, uk, es, hi, ta, fr, de, zh, ja, ko, ar).
-- typingMode: realtime-live
+- typingMode: realtime-stable
   $name: Typing Mode
-  $description: Realtime Live types instant words + refines in place. Realtime Stable only types full-context words. Commit Only types finalized sentences (zero backspaces).
+  $description: Realtime Stable (default) only types full-context words for fewer corrections. Realtime Live types instant words + refines in place. Commit Only types finalized sentences (zero backspaces).
   $options:
-  - realtime-live: Realtime Live (Lowest Latency)
   - realtime-stable: Realtime Stable (Fewer Corrections)
+  - realtime-live: Realtime Live (Lowest Latency)
   - commit-only: Commit Only (No Backspaces)
 - beamWidth: 4
   $name: Beam Width (Accuracy)
@@ -147,7 +150,10 @@ Zipformer2 + Silero VAD + end-of-turn detection).
   $description: Override the model dropdown with any tinyasr model name (e.g. tr-az, vi, he, id-ms).
 - enginePath: ""
   $name: Custom Engine Path (Optional)
-  $description: Full path to tinyasr-engine.exe. Leave empty to auto-detect in %LOCALAPPDATA%\TinyASR\.
+  $description: Full path to tinyasr-engine.exe. Leave empty to auto-download/detect in %LOCALAPPDATA%\TinyASR\.
+- engineDownloadUrl: ""
+  $name: Custom Engine Download URL (Optional)
+  $description: Override the GitHub Releases URL used to auto-download tinyasr-engine.exe on fresh installs.
 - modelsDir: ""
   $name: Custom Models Directory (Optional)
   $description: Folder for downloaded .tzf and silero_vad.onnx models. Leave empty for %LOCALAPPDATA%\TinyASR\models.
@@ -163,6 +169,7 @@ Zipformer2 + Silero VAD + end-of-turn detection).
 #include <dwrite.h>
 #include <dwmapi.h>
 #include <shellscalingapi.h>
+#include <shlobj.h>
 #include <shlwapi.h>
 #include <mmsystem.h>
 
@@ -204,6 +211,15 @@ constexpr UINT WM_APP_SETTINGS_CHANGED = WM_APP + 16;
 constexpr UINT WM_APP_FLUSH_PENDING = WM_APP + 17;
 constexpr UINT WM_APP_SHUTDOWN = WM_APP + 18;
 constexpr UINT WM_APP_MASK_KEYS = WM_APP + 19;
+constexpr UINT WM_APP_BOOTSTRAP_PROGRESS = WM_APP + 20;
+constexpr UINT WM_APP_BOOTSTRAP_DONE = WM_APP + 21;
+
+constexpr wchar_t kDefaultEngineUrlPrimary[] =
+    L"https://github.com/V3NK47XD/windhawk-mods/releases/latest/download/tinyasr-engine.exe";
+constexpr wchar_t kDefaultEngineUrlFallback[] =
+    L"https://github.com/V3NK47XD/windhawk-mods/releases/download/engine-v1.0.0/tinyasr-engine.exe";
+constexpr ULONGLONG kMinEngineExeBytes = 500ULL * 1024ULL;
+constexpr ULONGLONG kFallbackEngineBytes = 1329152ULL;
 
 constexpr wchar_t kOverlayClassName[] = L"TinyASRVoiceOverlayWnd";
 // Keep WS_EX_NOACTIVATE so clicking the tiny mic picker NEVER steals focus from the active app.
@@ -211,9 +227,9 @@ constexpr wchar_t kOverlayClassName[] = L"TinyASRVoiceOverlayWnd";
 constexpr DWORD kOverlayExStyle =
     WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE;
 
-// Fixed generous logical canvas so appear/disappear rotation & text growth NEVER reallocate the DIB buffer.
-constexpr float kCanvasLogW = 500.0f;
-constexpr float kCanvasLogH = 300.0f;
+// Fixed generous logical canvas so square card + words strip + mic menu + rotation NEVER reallocate DIB.
+constexpr float kCanvasLogW = 540.0f;
+constexpr float kCanvasLogH = 320.0f;
 constexpr float kEdgePadLog = 42.0f;
 
 enum class ActivationMode { Toggle, Hold };
@@ -249,7 +265,7 @@ struct Settings {
     bool escapeToCancel = true;
     std::wstring modelId = L"en-ru-uk";
     std::wstring language = L"en";
-    TypingMode typingMode = TypingMode::RealtimeLive;
+    TypingMode typingMode = TypingMode::RealtimeStable;
     int beamWidth = 4;
     int threads = 4;
     bool lowCpu = true;
@@ -266,6 +282,7 @@ struct Settings {
     std::wstring defaultInputDevice;
     int micDeviceIndex = -1;
     std::wstring customEnginePath;
+    std::wstring customEngineDownloadUrl;
     std::wstring customModelsDir;
 };
 
@@ -314,6 +331,10 @@ HANDLE g_engineProc = nullptr;
 HANDLE g_engineStdinWrite = nullptr;
 HANDLE g_engineStdoutRead = nullptr;
 std::thread g_engineReaderThread;
+std::thread g_bootstrapThread;
+std::atomic<bool> g_bootstrapping{false};
+std::mutex g_bootstrapProcMutex;
+HANDLE g_bootstrapCurlProc = nullptr;
 std::mutex g_stdinMutex;
 std::atomic<uint64_t> g_engineGen{0};
 std::atomic<bool> g_engineWantRunning{true};
@@ -353,14 +374,31 @@ std::atomic<bool> g_micDropdownOpenAtomic{false};
 float g_micDropdownProgress = 0.0f; // 0..1 smooth open/close
 bool g_micChipHovered = false;
 int g_dropdownHoveredItem = -1; // 0 = System Default, 1..N = device index (i-1)
+bool g_wordsPanelOpen = false;
+float g_wordsPanelProgress = 0.0f; // 0..1 smooth expand/collapse
+bool g_wordsBtnHovered = false;
+bool g_closeBtnHovered = false;
+float g_wordsStripWidth = 260.0f;
 bool g_mouseTracking = false;
 
 // Cached logical hit-rects inside fixed canvas (updated on every RenderOverlay).
 D2D1_RECT_F g_pillRectLog = {};
 D2D1_RECT_F g_micChipRectLog = {};
+D2D1_RECT_F g_closeBtnRectLog = {};
+D2D1_RECT_F g_wordsBtnRectLog = {};
 D2D1_RECT_F g_dropdownRectLog = {};
 std::vector<D2D1_RECT_F> g_dropdownItemRectsLog;
 bool g_micChipVisible = false;
+bool g_closeBtnVisible = false;
+bool g_wordsBtnVisible = false;
+
+// Drag-to-move state (resets cleanly to default anchor every time the overlay re-opens).
+int g_dragOffX = 0;
+int g_dragOffY = 0;
+bool g_isDragging = false;
+POINT g_dragStartCursor = {};
+int g_dragStartOffX = 0;
+int g_dragStartOffY = 0;
 
 // Audio visualization & fluid animation state (UI thread only).
 float g_targetVisible = 0.0f;
@@ -368,14 +406,37 @@ float g_visProgress = 0.0f;      // 0..1 monotonic eased timeline
 EnginePhase g_renderPhase = EnginePhase::Starting; // frozen while fading out so text never flashes
 float g_currentWidth = 178.0f;
 float g_currentHeight = 44.0f;
+// Real-time 12-band FFT spectrum + NCS circular ball visualizer state (UI thread only).
+constexpr int kNumFftBands = 12;
+constexpr int kNcsBars = 24; // 12 bands mirrored symmetrically around 360 deg
+constexpr int kNcsParticles = 10;
+
+struct NcsParticle {
+    float angle = 0.0f;
+    float radius = 14.0f;
+    float life = 0.0f;  // 0 = inactive, 0..1 active fade
+    float speed = 18.0f;
+    float size = 1.4f;
+};
+
+float g_rawBands[kNumFftBands] = {};
+bool g_hasLiveBands = false;
+float g_lastBandsTimeMs = 0.0f;
+float g_ncsBars[kNcsBars] = {};   // fast-reacting radial bars
+float g_ncsRing[kNcsBars] = {};   // slower-trailing outer NCS liquid ring
+float g_ncsAngleRad = 0.0f;       // continuous smooth rotation
+float g_ncsBassPulse = 0.0f;      // low-band thump driving core disc scale
+NcsParticle g_ncsParticles[kNcsParticles] = {};
+int g_nextParticleIdx = 0;
+float g_particleCooldown = 0.0f;
+
 float g_rawRms = 0.0f;
 float g_rawPeak = 0.0f;
 float g_smoothRms = 0.0f;
 float g_smoothPeak = 0.0f;
-float g_voiceActivity = 0.0f;    // 0 = idle listening (ambient sweep), 1 = talking (waveform)
+float g_voiceActivity = 0.0f;    // 0 = idle listening (ambient sweep), 1 = talking (NCS burst)
 float g_rippleProgress = 1.0f;   // 0..1 expanding flat ring on speech peaks
 float g_orbitPhase = 0.0f;       // continuous 0..1 perimeter sweep phase
-float g_bars[7] = {0.14f, 0.14f, 0.14f, 0.14f, 0.14f, 0.14f, 0.14f};
 float g_pulsePhase = 0.0f;
 float g_spinnerPhase = 0.0f;
 LARGE_INTEGER g_qpcFreq = {};
@@ -787,10 +848,10 @@ Settings LoadSettingsFromWindhawk() {
     s.language = ReadWhStringSetting(L"language", L"en");
     if (s.language.empty()) s.language = L"en";
 
-    std::wstring tm = ToLowerW(ReadWhStringSetting(L"typingMode", L"realtime-live"));
-    if (tm == L"realtime-stable") s.typingMode = TypingMode::RealtimeStable;
+    std::wstring tm = ToLowerW(ReadWhStringSetting(L"typingMode", L"realtime-stable"));
+    if (tm == L"realtime-live") s.typingMode = TypingMode::RealtimeLive;
     else if (tm == L"commit-only") s.typingMode = TypingMode::CommitOnly;
-    else s.typingMode = TypingMode::RealtimeLive;
+    else s.typingMode = TypingMode::RealtimeStable;
 
     s.beamWidth = std::clamp(Wh_GetIntSetting(L"beamWidth"), 1, 8);
     s.threads = std::clamp(Wh_GetIntSetting(L"threads"), 1, 16);
@@ -821,6 +882,7 @@ Settings LoadSettingsFromWindhawk() {
     s.defaultInputDevice = ReadWhStringSetting(L"defaultInputDevice", L"");
     s.micDeviceIndex = Wh_GetIntSetting(L"micDeviceIndex");
     s.customEnginePath = ExpandEnvPath(ReadWhStringSetting(L"enginePath", L""));
+    s.customEngineDownloadUrl = ReadWhStringSetting(L"engineDownloadUrl", L"");
     s.customModelsDir = ExpandEnvPath(ReadWhStringSetting(L"modelsDir", L""));
     return s;
 }
@@ -833,18 +895,56 @@ Settings GetSettingsSnapshot() {
 // ---------------------------------------------------------------------------
 // Paths
 // ---------------------------------------------------------------------------
+std::wstring GetDirectoryPart(const std::wstring& path) {
+    size_t slash = path.find_last_of(L"\\/");
+    return (slash == std::wstring::npos) ? L"" : path.substr(0, slash);
+}
+
+bool EnsureDirExists(const std::wstring& dir) {
+    if (dir.empty()) return false;
+    int rc = SHCreateDirectoryExW(nullptr, dir.c_str(), nullptr);
+    return (rc == ERROR_SUCCESS || rc == ERROR_ALREADY_EXISTS || rc == ERROR_FILE_EXISTS);
+}
+
+bool IsValidEngineFile(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    LARGE_INTEGER sz = {};
+    bool ok = false;
+    if (GetFileSizeEx(h, &sz) && static_cast<ULONGLONG>(sz.QuadPart) >= kMinEngineExeBytes) {
+        BYTE mz[2] = {};
+        DWORD read = 0;
+        if (ReadFile(h, mz, 2, &read, nullptr) && read == 2 && mz[0] == 'M' && mz[1] == 'Z') {
+            ok = true;
+        }
+    }
+    CloseHandle(h);
+    return ok;
+}
+
+std::wstring FormatDownloadDisplayLabel(const std::wstring& rawLabel, const std::wstring& modelId) {
+    if (rawLabel.find(L"engine") != std::wstring::npos) return L"Downloading engine";
+    if (rawLabel.find(L"Extracting VAD") != std::wstring::npos) return L"Extracting VAD";
+    if (rawLabel.find(L"Extracting") != std::wstring::npos) return L"Extracting model";
+    if (rawLabel.find(L"silero_vad") != std::wstring::npos) return L"Downloading VAD";
+    if (rawLabel.find(L".tzf") != std::wstring::npos) return L"Downloading " + modelId;
+    if (!rawLabel.empty()) return rawLabel;
+    return L"Downloading " + modelId;
+}
+
 std::wstring ResolveEnginePath(const Settings& s) {
-    if (!s.customEnginePath.empty() && PathFileExistsW(s.customEnginePath.c_str())) {
+    if (!s.customEnginePath.empty() && IsValidEngineFile(s.customEnginePath)) {
         return s.customEnginePath;
     }
     wchar_t storage[MAX_PATH] = {};
     if (Wh_GetModStoragePath(storage, MAX_PATH)) {
         std::wstring p = std::wstring(storage) + L"\\tinyasr-engine.exe";
-        if (PathFileExistsW(p.c_str())) return p;
+        if (IsValidEngineFile(p)) return p;
     }
     std::wstring localApp = ExpandEnvPath(L"%LOCALAPPDATA%\\TinyASR\\tinyasr-engine.exe");
-    if (PathFileExistsW(localApp.c_str())) return localApp;
-    return localApp;
+    if (IsValidEngineFile(localApp)) return localApp;
+    return s.customEnginePath.empty() ? localApp : s.customEnginePath;
 }
 
 std::wstring ResolveModelsDir(const Settings& s) {
@@ -1413,7 +1513,7 @@ std::wstring TailClipText(const std::wstring& s, size_t maxChars) {
     return L"…" + trimmed;
 }
 
-void ComputeDesiredPillSize(const Settings& s, EnginePhase phase, float& outW, float& outH) {
+void ComputeDesiredPillSize(const Settings& /*s*/, EnginePhase phase, float& outW, float& outH) {
     switch (phase) {
         case EnginePhase::Downloading:
             outW = 280.0f;
@@ -1433,14 +1533,9 @@ void ComputeDesiredPillSize(const Settings& s, EnginePhase phase, float& outW, f
             outH = 42.0f;
             break;
         case EnginePhase::Listening: {
-            // Extra 34px on the right holds the compact flat mic switcher button.
-            if (s.showPreviewText && !g_previewText.empty()) {
-                size_t len = std::min<size_t>(g_previewText.size(), 36);
-                outW = std::clamp(206.0f + static_cast<float>(len) * 6.4f, 246.0f, 434.0f);
-            } else {
-                outW = 212.0f;
-            }
-            outH = 44.0f;
+            // Main UI is a crisp compact rounded square showcasing the BIG reactive NCS circular ball.
+            outW = 124.0f;
+            outH = 124.0f;
             break;
         }
         case EnginePhase::Ready:
@@ -1542,30 +1637,50 @@ bool PointInRectF(float x, float y, const D2D1_RECT_F& r) {
     return x >= r.left && x <= r.right && y >= r.top && y <= r.bottom;
 }
 
-// Compute a point at arc-length distance `s` along a stadium/pill rounded rectangle perimeter (clockwise from top-left tangent).
+// Exact clockwise 8-segment perimeter sampling for ANY rounded rectangle (stadium pills AND rounded squares!).
 D2D1_POINT_2F SamplePillPerimeter(float left, float top, float right, float bottom, float r, float s) {
     constexpr float kPi = 3.1415926535f;
-    float straight = std::max(0.0f, (right - left) - 2.0f * r);
-    float arcLen = kPi * r;
-    float total = 2.0f * straight + 2.0f * arcLen;
+    r = std::clamp(r, 0.0f, std::min(right - left, bottom - top) * 0.5f);
+    float sw = std::max(0.0f, (right - left) - 2.0f * r); // horizontal straight edge length
+    float sh = std::max(0.0f, (bottom - top) - 2.0f * r); // vertical straight edge length
+    float qArc = 0.5f * kPi * r;                          // quarter-circle corner arc length
+    float total = 2.0f * sw + 2.0f * sh + 4.0f * qArc;
     if (total <= 0.001f) return D2D1::Point2F(left, top);
     s = std::fmod(s, total);
     if (s < 0.0f) s += total;
 
     // 1. Top straight edge (left+r -> right-r)
-    if (s < straight) return D2D1::Point2F(left + r + s, top);
-    s -= straight;
-    // 2. Right semicircle (-pi/2 -> +pi/2)
-    if (s < arcLen) {
-        float ang = -kPi * 0.5f + (s / arcLen) * kPi;
+    if (s < sw) return D2D1::Point2F(left + r + s, top);
+    s -= sw;
+    // 2. Top-right corner (-pi/2 -> 0)
+    if (s < qArc) {
+        float ang = -kPi * 0.5f + (s / qArc) * (kPi * 0.5f);
         return D2D1::Point2F((right - r) + std::cos(ang) * r, (top + r) + std::sin(ang) * r);
     }
-    s -= arcLen;
-    // 3. Bottom straight edge (right-r -> left+r)
-    if (s < straight) return D2D1::Point2F(right - r - s, bottom);
-    s -= straight;
-    // 4. Left semicircle (+pi/2 -> +3*pi/2)
-    float ang = kPi * 0.5f + (s / arcLen) * kPi;
+    s -= qArc;
+    // 3. Right straight edge (top+r -> bottom-r)
+    if (s < sh) return D2D1::Point2F(right, top + r + s);
+    s -= sh;
+    // 4. Bottom-right corner (0 -> +pi/2)
+    if (s < qArc) {
+        float ang = (s / qArc) * (kPi * 0.5f);
+        return D2D1::Point2F((right - r) + std::cos(ang) * r, (bottom - r) + std::sin(ang) * r);
+    }
+    s -= qArc;
+    // 5. Bottom straight edge (right-r -> left+r)
+    if (s < sw) return D2D1::Point2F(right - r - s, bottom);
+    s -= sw;
+    // 6. Bottom-left corner (+pi/2 -> +pi)
+    if (s < qArc) {
+        float ang = kPi * 0.5f + (s / qArc) * (kPi * 0.5f);
+        return D2D1::Point2F((left + r) + std::cos(ang) * r, (bottom - r) + std::sin(ang) * r);
+    }
+    s -= qArc;
+    // 7. Left straight edge (bottom-r -> top+r)
+    if (s < sh) return D2D1::Point2F(left, bottom - r - s);
+    s -= sh;
+    // 8. Top-left corner (+pi -> +3*pi/2)
+    float ang = kPi + (qArc > 0.0001f ? (s / qArc) : 0.0f) * (kPi * 0.5f);
     return D2D1::Point2F((left + r) + std::cos(ang) * r, (top + r) + std::sin(ang) * r);
 }
 
@@ -1575,11 +1690,13 @@ void DrawPerimeterSweep(
     float headFrac, float sweepFrac, const D2D1_COLOR_F& baseCol, float maxAlpha, float strokeW) {
     if (maxAlpha <= 0.005f) return;
     constexpr float kPi = 3.1415926535f;
-    float straight = std::max(0.0f, (right - left) - 2.0f * r);
-    float total = 2.0f * straight + 2.0f * kPi * r;
+    r = std::clamp(r, 0.0f, std::min(right - left, bottom - top) * 0.5f);
+    float sw = std::max(0.0f, (right - left) - 2.0f * r);
+    float sh = std::max(0.0f, (bottom - top) - 2.0f * r);
+    float total = 2.0f * sw + 2.0f * sh + 2.0f * kPi * r;
     if (total <= 1.0f) return;
 
-    constexpr int kSegs = 22;
+    constexpr int kSegs = 28;
     float headS = headFrac * total;
     float tailLen = sweepFrac * total;
     D2D1_POINT_2F prev = SamplePillPerimeter(left, top, right, bottom, r, headS - tailLen);
@@ -1612,6 +1729,102 @@ void DrawFlatMicIcon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, float c
     // Stem + foot
     rt->DrawLine(D2D1::Point2F(cx, botY), D2D1::Point2F(cx, cy + 5.1f * s), brush, 1.3f * s);
     rt->DrawLine(D2D1::Point2F(cx - 2.6f * s, cy + 5.1f * s), D2D1::Point2F(cx + 2.6f * s, cy + 5.1f * s), brush, 1.3f * s);
+}
+
+void DrawNcsVisualizerBall(
+    ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush,
+    float cx, float cy, const D2D1_COLOR_F& accent, const D2D1_COLOR_F& coreBg, float alpha) {
+    constexpr float kTwoPi = 6.283185307f;
+    const float talk = g_voiceActivity;
+    const float baseCoreR = 13.6f + g_ncsBassPulse * 2.8f + 0.55f * std::sin(g_pulsePhase * 2.6f) * (1.0f - talk);
+    const float barStartR = baseCoreR + 2.0f;
+    const float maxSpike = 13.8f;
+    const float maxRingR = 33.5f;
+
+    // 1. Subtle flat radial micro-particles drifting outward from the ring on speech peaks.
+    for (int i = 0; i < kNcsParticles; ++i) {
+        const auto& pt = g_ncsParticles[i];
+        if (pt.life <= 0.01f) continue;
+        float px = cx + std::cos(pt.angle) * pt.radius;
+        float py = cy + std::sin(pt.angle) * pt.radius;
+        float pa = pt.life * (0.50f + 0.50f * talk) * alpha;
+        brush->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, pa));
+        rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(px, py), pt.size * pt.life, pt.size * pt.life), brush);
+    }
+
+    // 2. Thin expanding hollow shockwave ring on strong voice transients.
+    if (g_rippleProgress < 1.0f) {
+        float rr = barStartR + 3.0f + EaseOutCubic(g_rippleProgress) * 16.5f;
+        float ra = (1.0f - g_rippleProgress) * 0.62f * alpha;
+        brush->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, ra));
+        rt->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), rr, rr), brush, 1.3f);
+    }
+
+    // 3. Iconic NCS trailing outer liquid polygon ring (slower release envelope than the radial bars!).
+    if (g_d2dFactory) {
+        ID2D1PathGeometry* geom = nullptr;
+        if (SUCCEEDED(g_d2dFactory->CreatePathGeometry(&geom)) && geom) {
+            ID2D1GeometrySink* sink = nullptr;
+            if (SUCCEEDED(geom->Open(&sink)) && sink) {
+                for (int i = 0; i < kNcsBars; ++i) {
+                    float ang = g_ncsAngleRad + (static_cast<float>(i) / kNcsBars) * kTwoPi;
+                    float rad = std::min(maxRingR, barStartR + 2.0f + g_ncsRing[i] * (maxSpike + 1.6f));
+                    D2D1_POINT_2F p = D2D1::Point2F(cx + std::cos(ang) * rad, cy + std::sin(ang) * rad);
+                    if (i == 0) sink->BeginFigure(p, D2D1_FIGURE_BEGIN_HOLLOW);
+                    else sink->AddLine(p);
+                }
+                sink->EndFigure(D2D1_FIGURE_END_CLOSED);
+                sink->Close();
+                sink->Release();
+
+                float ringA = (0.38f + 0.46f * talk) * alpha;
+                brush->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, ringA));
+                rt->DrawGeometry(geom, brush, 1.25f);
+            }
+            geom->Release();
+        }
+    }
+
+    // 4. 24 mirrored radial NCS spectrum bars rotating smoothly around the core ball.
+    for (int i = 0; i < kNcsBars; ++i) {
+        float val = g_ncsBars[i];
+        float ang = g_ncsAngleRad + (static_cast<float>(i) / kNcsBars) * kTwoPi;
+        float ca = std::cos(ang);
+        float sa = std::sin(ang);
+        float spike = std::max(2.6f, val * maxSpike);
+        float r0 = barStartR;
+        float r1 = std::min(maxRingR - 0.8f, barStartR + spike);
+        D2D1_POINT_2F p0 = D2D1::Point2F(cx + ca * r0, cy + sa * r0);
+        D2D1_POINT_2F p1 = D2D1::Point2F(cx + ca * r1, cy + sa * r1);
+
+        float barA = (0.64f + 0.36f * std::clamp(talk * 0.6f + val * 0.7f, 0.0f, 1.0f)) * alpha;
+        float barW = 2.05f + val * 0.72f;
+        float hot = std::clamp((val - 0.52f) * 1.15f, 0.0f, 0.48f) * talk;
+        brush->SetColor(D2D1::ColorF(
+            accent.r + (1.0f - accent.r) * hot,
+            accent.g + (0.90f - accent.g) * hot,
+            accent.b + (0.92f - accent.b) * hot,
+            barA));
+        rt->DrawLine(p0, p1, brush, barW, nullptr);
+    }
+
+    // 5. Core circular NCS ball (pitch-black center disc + crisp pulsing #FF2F4D ring + center dot).
+    D2D1_ELLIPSE coreEll = D2D1::Ellipse(D2D1::Point2F(cx, cy), baseCoreR, baseCoreR);
+    brush->SetColor(D2D1::ColorF(coreBg.r, coreBg.g, coreBg.b, 1.0f * alpha));
+    rt->FillEllipse(coreEll, brush);
+    brush->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, (0.84f + 0.16f * talk) * alpha));
+    rt->DrawEllipse(coreEll, brush, 1.65f + 0.85f * g_ncsBassPulse);
+
+    // Subtle inner pulsing dot representing the active mic center.
+    float dotR = 3.8f + g_ncsBassPulse * 2.1f + 0.45f * std::sin(g_pulsePhase * 3.0f) * (1.0f - talk);
+    brush->SetColor(D2D1::ColorF(accent.r, accent.g, accent.b, (0.88f + 0.12f * talk) * alpha));
+    rt->FillEllipse(D2D1::Ellipse(D2D1::Point2F(cx, cy), dotR, dotR), brush);
+}
+
+void DrawTextLinesIcon(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, float left, float cy) {
+    rt->DrawLine(D2D1::Point2F(left, cy - 3.0f), D2D1::Point2F(left + 8.5f, cy - 3.0f), brush, 1.2f);
+    rt->DrawLine(D2D1::Point2F(left, cy), D2D1::Point2F(left + 7.0f, cy), brush, 1.2f);
+    rt->DrawLine(D2D1::Point2F(left, cy + 3.0f), D2D1::Point2F(left + 5.0f, cy + 3.0f), brush, 1.2f);
 }
 
 void DrawChevron(ID2D1RenderTarget* rt, ID2D1SolidColorBrush* brush, float cx, float cy, bool up) {
@@ -1699,13 +1912,18 @@ void RenderOverlay() {
         : std::max(120.0f * totalScale, basePillBotScreenPx - static_cast<float>(mon.top) + 36.0f * totalScale);
 
     // Move the actual OS window vertically so Windows clips cleanly at the monitor edge (zero canvas clipping!).
+    // Add temporary drag offset (reset every time the overlay re-opens).
     int winOffsetY = static_cast<int>(std::round(travelFrac * offScreenDistPx));
-    g_winY = isBottom ? (baseWinY + winOffsetY) : (baseWinY - winOffsetY);
+    g_winX += g_dragOffX;
+    g_winY = (isBottom ? (baseWinY + winOffsetY) : (baseWinY - winOffsetY)) + g_dragOffY;
 
-    // Bloom smoothly from a compact capsule into full pill width (applying subtle pop scale).
+    EnginePhase drawPhase = g_renderPhase;
+    // Rounded-square corner radius (24px) for Listening card, stadium pill for status toasts!
     float pillH = g_currentHeight * scalePop;
-    float pillW = (g_currentHeight + (g_currentWidth - g_currentHeight) * widthEase) * scalePop;
-    float radius = pillH * 0.5f;
+    float pillW = (drawPhase == EnginePhase::Listening)
+        ? (g_currentWidth * scalePop)
+        : ((g_currentHeight + (g_currentWidth - g_currentHeight) * widthEase) * scalePop);
+    float radius = (drawPhase == EnginePhase::Listening) ? (24.0f * scalePop) : (pillH * 0.5f);
 
     float cy = baseCy;
     float cx = isRight ? (kCanvasLogW - kEdgePadLog - pillW * 0.5f) : (kCanvasLogW * 0.5f);
@@ -1716,7 +1934,11 @@ void RenderOverlay() {
 
     g_pillRectLog = D2D1::RectF(left, top, right, bottom);
     g_micChipVisible = false;
+    g_closeBtnVisible = false;
+    g_wordsBtnVisible = false;
     g_micChipRectLog = D2D1::RectF(0, 0, 0, 0);
+    g_closeBtnRectLog = D2D1::RectF(0, 0, 0, 0);
+    g_wordsBtnRectLog = D2D1::RectF(0, 0, 0, 0);
     g_dropdownRectLog = D2D1::RectF(0, 0, 0, 0);
     g_dropdownItemRectsLog.clear();
 
@@ -1729,7 +1951,6 @@ void RenderOverlay() {
         D2D1::Matrix3x2F::Scale(totalScale, totalScale);
     g_dcTarget->SetTransform(xform);
 
-    EnginePhase drawPhase = g_renderPhase;
     D2D1_COLOR_F accent = ColorFromRef(s.accentRgb, outerAlpha);
     D2D1_COLOR_F liveAccent = accent;
     if (drawPhase == EnginePhase::Error) {
@@ -1764,25 +1985,127 @@ void RenderOverlay() {
         hoverCol = D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.22f * outerAlpha);
         surfaceAltCol = D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.13f * outerAlpha * contentAlpha);
     } else {
-        bgCol = D2D1::ColorF(
-            0.055f + liveAccent.r * 0.068f,
-            0.045f + liveAccent.g * 0.025f,
-            0.055f + liveAccent.b * 0.035f,
-            0.97f * outerAlpha);
-        borderCol = D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.36f * outerAlpha);
-        textCol = D2D1::ColorF(0.99f, 0.96f, 0.97f, 0.98f * outerAlpha * contentAlpha);
-        subTextCol = D2D1::ColorF(0.80f, 0.68f, 0.72f, 0.92f * outerAlpha * contentAlpha);
-        hoverCol = D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.22f * outerAlpha);
-        surfaceAltCol = D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.13f * outerAlpha * contentAlpha);
+        // Pure pitch-black background as requested, with vivid #FF2F4D borders & accents.
+        bgCol = D2D1::ColorF(0.0f, 0.0f, 0.0f, 0.99f * outerAlpha);
+        borderCol = D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.42f * outerAlpha);
+        textCol = D2D1::ColorF(1.0f, 0.98f, 0.98f, 0.99f * outerAlpha * contentAlpha);
+        subTextCol = D2D1::ColorF(0.76f, 0.66f, 0.70f, 0.90f * outerAlpha * contentAlpha);
+        hoverCol = D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.24f * outerAlpha);
+        surfaceAltCol = D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.14f * outerAlpha * contentAlpha);
     }
 
     ID2D1SolidColorBrush* brush = nullptr;
     g_dcTarget->CreateSolidColorBrush(bgCol, &brush);
     if (brush) {
-        // 1. Flat accent-infused pill background (NO drop shadow, NO blurry halo).
+        // 1. Flat pitch-black rounded card background (NO drop shadow, NO blurry halo).
         D2D1_ROUNDED_RECT pill = D2D1::RoundedRect(D2D1::RectF(left, top, right, bottom), radius, radius);
         brush->SetColor(bgCol);
         g_dcTarget->FillRoundedRectangle(pill, brush);
+
+        // 1b. NCS-style 4-way directional FFT-reactive waves + 360° undulating ripple rings (clipped inside card!).
+        if (drawPhase == EnginePhase::Listening && g_d2dFactory && outerAlpha > 0.05f) {
+            ID2D1RoundedRectangleGeometry* clipGeo = nullptr;
+            if (SUCCEEDED(g_d2dFactory->CreateRoundedRectangleGeometry(pill, &clipGeo)) && clipGeo) {
+                g_dcTarget->PushLayer(D2D1::LayerParameters(D2D1::InfiniteRect(), clipGeo), nullptr);
+
+                constexpr float kPi = 3.1415926535f;
+                constexpr float kTwoPi = 6.283185307f;
+                const float talk = g_voiceActivity;
+                const float waveCy = cy - 1.0f;
+                const float halfW = (right - left) * 0.5f;
+                const float halfH = (bottom - top) * 0.5f;
+                const float maxRippleR = std::max(halfW, halfH) * 1.18f;
+
+                // Helper: smooth interpolated FFT band lookup for distance fraction u in [0, 1].
+                auto sampleBand = [](float u) -> float {
+                    float pos = std::clamp(u, 0.0f, 1.0f) * static_cast<float>(kNumFftBands - 1);
+                    int i0 = static_cast<int>(pos);
+                    int i1 = std::min(kNumFftBands - 1, i0 + 1);
+                    float f = pos - static_cast<float>(i0);
+                    return g_ncsBars[i0] * (1.0f - f) + g_ncsBars[i1] * f;
+                };
+
+                // (i) 3 expanding 360° soundwave ripple rings (undulating organically when sound hits!).
+                constexpr int kRingSegs = 36;
+                float rippleRate = 0.28f + talk * 0.34f;
+                for (int ri = 0; ri < 3; ++ri) {
+                    float u = std::fmod(g_pulsePhase * rippleRate + ri * 0.3333f, 1.0f);
+                    float baseR = 14.0f + u * maxRippleR;
+                    float bell = std::sin(u * kPi);
+                    float ra = bell * (0.06f + 0.16f * talk) * outerAlpha;
+                    if (ra <= 0.004f) continue;
+
+                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, ra));
+                    float wobbleAmp = (0.4f + 3.2f * talk * (0.5f + 0.5f * g_ncsBassPulse)) * bell;
+                    D2D1_POINT_2F firstPt = {}, prevPt = {};
+                    for (int si = 0; si < kRingSegs; ++si) {
+                        float ang = (static_cast<float>(si) / static_cast<float>(kRingSegs)) * kTwoPi;
+                        float bandMod = sampleBand(std::fabs(std::sin(ang * 2.0f)));
+                        float r = baseR + std::sin(ang * 6.0f + g_pulsePhase * 4.2f - ri * 1.4f) * wobbleAmp * (0.45f + 0.85f * bandMod);
+                        D2D1_POINT_2F pt = D2D1::Point2F(cx + std::cos(ang) * r, waveCy + std::sin(ang) * r);
+                        if (si == 0) firstPt = pt;
+                        else g_dcTarget->DrawLine(prevPt, pt, brush, 0.95f + 0.4f * talk);
+                        prevPt = pt;
+                    }
+                    g_dcTarget->DrawLine(prevPt, firstPt, brush, 0.95f + 0.4f * talk);
+                }
+
+                // (ii) Horizontal mirrored audio waves shooting outward Left <- Center -> Right!
+                constexpr int kDirSteps = 22;
+                for (int layer = 0; layer < 2; ++layer) {
+                    float layerScale = (layer == 0) ? 1.0f : -0.68f;
+                    float la = (layer == 0 ? (0.045f + 0.30f * talk) : (0.03f + 0.19f * talk)) * outerAlpha;
+                    float sw = (layer == 0 ? (0.95f + 0.45f * talk) : 0.85f);
+                    float speed = (layer == 0) ? 7.8f : 5.6f;
+                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, la));
+                    for (int side = -1; side <= 1; side += 2) {
+                        D2D1_POINT_2F prev = {};
+                        for (int si = 0; si <= kDirSteps; ++si) {
+                            float u = static_cast<float>(si) / static_cast<float>(kDirSteps); // 0 = center -> 1 = edge
+                            float dist = u * halfW;
+                            float x = cx + static_cast<float>(side) * dist;
+                            // Fade smoothly near center core and card edge so wave emerges organically.
+                            float env = std::sin(u * kPi);
+                            float band = sampleBand(u);
+                            float amp = (1.6f + talk * (6.5f + 13.5f * band)) * env * layerScale;
+                            float travel = std::sin(u * 13.5f - g_pulsePhase * speed + layer * 1.1f);
+                            float y = waveCy + travel * amp;
+                            D2D1_POINT_2F pt = D2D1::Point2F(x, y);
+                            if (si > 0) g_dcTarget->DrawLine(prev, pt, brush, sw);
+                            prev = pt;
+                        }
+                    }
+                }
+
+                // (iii) Vertical mirrored audio waves shooting outward Top ^ Center v Bottom!
+                for (int layer = 0; layer < 2; ++layer) {
+                    float layerScale = (layer == 0) ? 1.0f : -0.68f;
+                    float la = (layer == 0 ? (0.038f + 0.24f * talk) : (0.025f + 0.15f * talk)) * outerAlpha;
+                    float sw = (layer == 0 ? (0.90f + 0.40f * talk) : 0.80f);
+                    float speed = (layer == 0) ? 7.2f : 5.2f;
+                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, la));
+                    for (int side = -1; side <= 1; side += 2) {
+                        D2D1_POINT_2F prev = {};
+                        for (int si = 0; si <= kDirSteps; ++si) {
+                            float u = static_cast<float>(si) / static_cast<float>(kDirSteps); // 0 = center -> 1 = edge
+                            float dist = u * halfH;
+                            float y = waveCy + static_cast<float>(side) * dist;
+                            float env = std::sin(u * kPi);
+                            float band = sampleBand(u);
+                            float amp = (1.3f + talk * (5.5f + 11.5f * band)) * env * layerScale;
+                            float travel = std::sin(u * 13.5f - g_pulsePhase * speed + 0.8f + layer * 1.1f);
+                            float x = cx + travel * amp;
+                            D2D1_POINT_2F pt = D2D1::Point2F(x, y);
+                            if (si > 0) g_dcTarget->DrawLine(prev, pt, brush, sw);
+                            prev = pt;
+                        }
+                    }
+                }
+
+                g_dcTarget->PopLayer();
+                clipGeo->Release();
+            }
+        }
 
         // 2. Vivid accent border (crisp tinted hairline when idle -> bold vivid accent when talking).
         if (drawPhase == EnginePhase::Listening) {
@@ -1823,110 +2146,107 @@ void RenderOverlay() {
             float iAlpha = outerAlpha * contentAlpha;
 
             if (drawPhase == EnginePhase::Listening) {
-                // a) Vivid flat status dot + expanding hollow ripple ring on speech peaks.
-                float dotCx = left + 21.0f;
-                float dotCy = cy;
-                if (g_rippleProgress < 1.0f) {
-                    float rr = 5.0f + EaseOutCubic(g_rippleProgress) * 10.5f;
-                    float ra = (1.0f - g_rippleProgress) * 0.72f * iAlpha;
-                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, ra));
-                    g_dcTarget->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(dotCx, dotCy), rr, rr), brush, 1.25f);
-                }
-                float dotR = 4.0f + 0.55f * std::sin(g_pulsePhase * 2.8f) * (1.0f - g_voiceActivity) + g_voiceActivity * 0.85f;
-                brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, (0.85f + 0.15f * g_voiceActivity) * iAlpha));
-                g_dcTarget->FillEllipse(D2D1::Ellipse(D2D1::Point2F(dotCx, dotCy), dotR, dotR), brush);
+                // --- PART 1: Compact pitch-black square with BIG centered NCS circular ball ---
+                D2D1_COLOR_F coreBg = (s.theme == OverlayTheme::Light)
+                    ? D2D1::ColorF(1.0f, 1.0f, 1.0f, 1.0f)
+                    : D2D1::ColorF(0.0f, 0.0f, 0.0f, 1.0f);
 
-                // b) 7-bar symmetric flat voice equalizer in vivid #FF2F4D.
-                float barStartX = left + 35.0f;
-                float barW = 2.7f;
-                float barGap = 3.0f;
-                float maxBarH = 22.0f;
-                for (int i = 0; i < 7; ++i) {
-                    float h = std::max(3.6f, g_bars[i] * maxBarH);
-                    float bx = barStartX + i * (barW + barGap);
-                    D2D1_ROUNDED_RECT br = D2D1::RoundedRect(
-                        D2D1::RectF(bx, cy - h * 0.5f, bx + barW, cy + h * 0.5f),
-                        barW * 0.5f, barW * 0.5f);
-                    float barA = (0.64f + 0.36f * std::clamp(g_voiceActivity + g_bars[i] * 0.35f, 0.0f, 1.0f)) * iAlpha;
-                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, barA));
-                    g_dcTarget->FillRoundedRectangle(br, brush);
-                }
-
-                // c) Small flat mic selector chip tinted with accent color.
-                float chipW = 32.0f;
-                float chipH = 24.0f;
-                float chipRight = right - 10.0f;
-                float chipLeft = chipRight - chipW;
-                D2D1_RECT_F chipRc = D2D1::RectF(chipLeft, cy - chipH * 0.5f, chipRight, cy + chipH * 0.5f);
+                // Top-left: small flat mic switcher button (switches mic for THIS session only).
+                float chipW = 29.0f;
+                float chipH = 19.0f;
+                float chipLeft = left + 9.0f;
+                float chipRight = chipLeft + chipW;
+                float chipTop = top + 8.0f;
+                D2D1_RECT_F chipRc = D2D1::RectF(chipLeft, chipTop, chipRight, chipTop + chipH);
                 g_micChipRectLog = chipRc;
                 g_micChipVisible = (contentAlpha > 0.45f && t > 0.5f);
 
-                D2D1_ROUNDED_RECT chipRr = D2D1::RoundedRect(chipRc, 12.0f, 12.0f);
+                D2D1_ROUNDED_RECT chipRr = D2D1::RoundedRect(chipRc, 9.5f, 9.5f);
                 if (g_micDropdownOpen) {
-                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.28f * iAlpha));
+                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.30f * iAlpha));
                     g_dcTarget->FillRoundedRectangle(chipRr, brush);
-                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.62f * iAlpha));
+                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.68f * iAlpha));
                     g_dcTarget->DrawRoundedRectangle(chipRr, brush, 1.0f);
                 } else if (g_micChipHovered) {
                     brush->SetColor(hoverCol);
                     g_dcTarget->FillRoundedRectangle(chipRr, brush);
-                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.42f * iAlpha));
+                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.44f * iAlpha));
                     g_dcTarget->DrawRoundedRectangle(chipRr, brush, 0.9f);
                 } else {
                     brush->SetColor(surfaceAltCol);
                     g_dcTarget->FillRoundedRectangle(chipRr, brush);
                 }
-                brush->SetColor(g_micDropdownOpen ? accentC : (g_micChipHovered ? textCol : D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.88f * iAlpha)));
-                DrawFlatMicIcon(g_dcTarget, brush, chipLeft + 11.5f, cy, 0.85f);
-                DrawChevron(g_dcTarget, brush, chipLeft + 23.0f, cy, g_micDropdownOpen);
+                brush->SetColor(g_micDropdownOpen ? accentC : (g_micChipHovered ? textCol : D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.92f * iAlpha)));
+                DrawFlatMicIcon(g_dcTarget, brush, chipLeft + 10.5f, chipTop + chipH * 0.5f, 0.72f);
+                DrawChevron(g_dcTarget, brush, chipLeft + 21.0f, chipTop + chipH * 0.5f, g_micDropdownOpen);
 
-                // d) Vivid accent-tinted language badge right next to the mic chip.
-                std::wstring badge = s.language;
-                for (auto& c : badge) c = static_cast<wchar_t>(std::towupper(c));
-                if (badge.size() > 4) badge = badge.substr(0, 4);
-                float badgeW = 24.0f;
-                float badgeH = 18.0f;
-                float badgeRight = chipLeft - 6.0f;
-                float badgeLeft = badgeRight - badgeW;
-                D2D1_ROUNDED_RECT badgeRc = D2D1::RoundedRect(
-                    D2D1::RectF(badgeLeft, cy - badgeH * 0.5f, badgeRight, cy + badgeH * 0.5f),
-                    5.0f, 5.0f);
-                brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.22f * iAlpha));
-                g_dcTarget->FillRoundedRectangle(badgeRc, brush);
-                brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.45f * iAlpha));
-                g_dcTarget->DrawRoundedRectangle(badgeRc, brush, 0.85f);
-                brush->SetColor(accentC);
-                if (g_fontBadge) {
-                    g_dcTarget->DrawText(badge.c_str(), static_cast<UINT32>(badge.size()), g_fontBadge,
-                                         D2D1::RectF(badgeLeft, cy - badgeH * 0.5f, badgeRight, cy + badgeH * 0.5f),
-                                         brush);
-                }
+                // Top-right: crisp flat close (X) button — closes/stops just like pressing the shortcut.
+                float cbSize = 19.0f;
+                float cbRight = right - 9.0f;
+                float cbLeft = cbRight - cbSize;
+                float cbTop = top + 8.0f;
+                D2D1_RECT_F cbRc = D2D1::RectF(cbLeft, cbTop, cbRight, cbTop + cbSize);
+                g_closeBtnRectLog = cbRc;
+                g_closeBtnVisible = (contentAlpha > 0.45f && t > 0.5f);
 
-                // e) Live transcript preview OR minimal "Listening" timer.
-                float textLeft = barStartX + 7.0f * (barW + barGap) + 7.0f;
-                float textRight = badgeLeft - 8.0f;
-                if (textRight > textLeft + 8.0f && g_fontMain) {
-                    if (s.showPreviewText && !g_previewText.empty()) {
-                        std::wstring clipped = TailClipText(g_previewText, 36);
-                        brush->SetColor(textCol);
-                        g_dcTarget->DrawText(clipped.c_str(), static_cast<UINT32>(clipped.size()), g_fontMain,
-                                             D2D1::RectF(textLeft, top, textRight, bottom), brush,
-                                             D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                    } else {
-                        DWORD secs = (GetTickCount() - g_sessionStartTick) / 1000;
-                        wchar_t label[48] = {};
-                        swprintf_s(label, L"Listening  %u:%02u", secs / 60, secs % 60);
-                        brush->SetColor(subTextCol);
-                        g_dcTarget->DrawText(label, static_cast<UINT32>(wcslen(label)), g_fontSmall ? g_fontSmall : g_fontMain,
-                                             D2D1::RectF(textLeft, top, textRight, bottom), brush,
-                                             D2D1_DRAW_TEXT_OPTIONS_CLIP);
-                    }
+                D2D1_ROUNDED_RECT cbRr = D2D1::RoundedRect(cbRc, cbSize * 0.5f, cbSize * 0.5f);
+                if (g_closeBtnHovered) {
+                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.34f * iAlpha));
+                    g_dcTarget->FillRoundedRectangle(cbRr, brush);
+                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.76f * iAlpha));
+                    g_dcTarget->DrawRoundedRectangle(cbRr, brush, 0.95f);
+                } else {
+                    brush->SetColor(surfaceAltCol);
+                    g_dcTarget->FillRoundedRectangle(cbRr, brush);
                 }
+                float xCx = cbLeft + cbSize * 0.5f;
+                float xCy = cbTop + cbSize * 0.5f;
+                float xr = 3.2f;
+                brush->SetColor(g_closeBtnHovered ? textCol : D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.92f * iAlpha));
+                g_dcTarget->DrawLine(D2D1::Point2F(xCx - xr, xCy - xr), D2D1::Point2F(xCx + xr, xCy + xr), brush, 1.35f);
+                g_dcTarget->DrawLine(D2D1::Point2F(xCx + xr, xCy - xr), D2D1::Point2F(xCx - xr, xCy + xr), brush, 1.35f);
+
+                // Center HERO: BIG reactive NCS circular ball (centered evenly between top & bottom chips)!
+                DrawNcsVisualizerBall(g_dcTarget, brush, cx, cy - 1.0f, liveAccent, coreBg, iAlpha);
+
+                // Bottom-center: compact toggle chip to show/hide PART 2 (horizontal words-only strip!).
+                float wbW = 54.0f;
+                float wbH = 17.0f;
+                float wbLeft = cx - wbW * 0.5f;
+                float wbTop = bottom - wbH - 6.0f;
+                D2D1_RECT_F wbRc = D2D1::RectF(wbLeft, wbTop, wbLeft + wbW, wbTop + wbH);
+                g_wordsBtnRectLog = wbRc;
+                g_wordsBtnVisible = (contentAlpha > 0.45f && t > 0.5f);
+
+                D2D1_ROUNDED_RECT wbRr = D2D1::RoundedRect(wbRc, 8.5f, 8.5f);
+                if (g_wordsPanelOpen) {
+                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.28f * iAlpha));
+                    g_dcTarget->FillRoundedRectangle(wbRr, brush);
+                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.65f * iAlpha));
+                    g_dcTarget->DrawRoundedRectangle(wbRr, brush, 0.9f);
+                } else if (g_wordsBtnHovered) {
+                    brush->SetColor(hoverCol);
+                    g_dcTarget->FillRoundedRectangle(wbRr, brush);
+                    brush->SetColor(D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.44f * iAlpha));
+                    g_dcTarget->DrawRoundedRectangle(wbRr, brush, 0.9f);
+                } else {
+                    brush->SetColor(surfaceAltCol);
+                    g_dcTarget->FillRoundedRectangle(wbRr, brush);
+                }
+                brush->SetColor(g_wordsPanelOpen ? accentC : (g_wordsBtnHovered ? textCol : D2D1::ColorF(liveAccent.r, liveAccent.g, liveAccent.b, 0.88f * iAlpha)));
+                DrawTextLinesIcon(g_dcTarget, brush, wbLeft + 11.0f, wbTop + wbH * 0.5f);
+                bool chevUp = isBottom ? !g_wordsPanelOpen : g_wordsPanelOpen;
+                DrawChevron(g_dcTarget, brush, wbLeft + 38.0f, wbTop + wbH * 0.5f, chevUp);
             } else if (drawPhase == EnginePhase::Downloading) {
                 float innerL = left + 18.0f;
                 float innerR = right - 18.0f;
-                wchar_t txt[96] = {};
-                swprintf_s(txt, L"Downloading %s…  %d%%", s.modelId.c_str(), g_downloadPct);
+                std::wstring baseLbl = FormatDownloadDisplayLabel(g_downloadLabel, s.modelId);
+                wchar_t txt[128] = {};
+                if (baseLbl.find(L"Extracting") != std::wstring::npos) {
+                    swprintf_s(txt, L"%s…", baseLbl.c_str());
+                } else {
+                    swprintf_s(txt, L"%s…  %d%%", baseLbl.c_str(), g_downloadPct);
+                }
                 brush->SetColor(textCol);
                 if (g_fontSmall) {
                     g_dcTarget->DrawText(txt, static_cast<UINT32>(wcslen(txt)), g_fontSmall,
@@ -1988,7 +2308,43 @@ void RenderOverlay() {
             }
         }
 
-        // 4. Compact flat per-session input device popup menu (always dead-level, anchored to mic chip!).
+        // 4. --- PART 2: Horizontal WORDS-ONLY strip (toggled via dropdown chip on main square) ---
+        if (g_wordsPanelProgress > 0.01f && drawPhase == EnginePhase::Listening) {
+            g_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(totalScale, totalScale));
+            float wp = EaseOutCubic(std::clamp(g_wordsPanelProgress, 0.0f, 1.0f));
+            float wpAlpha = outerAlpha * wp;
+            float wH = 38.0f;
+            float wW = g_wordsStripWidth;
+            float wGap = 10.0f;
+            float wSlide = (1.0f - wp) * 8.0f;
+            float wCx = isRight ? (right - wW * 0.5f) : cx;
+            float wLeft = std::max(8.0f, std::min(kCanvasLogW - 8.0f - wW, wCx - wW * 0.5f));
+            float wTop = isBottom ? (top - wGap - wH + wSlide) : (bottom + wGap - wSlide);
+            D2D1_ROUNDED_RECT wRr = D2D1::RoundedRect(D2D1::RectF(wLeft, wTop, wLeft + wW, wTop + wH), wH * 0.5f, wH * 0.5f);
+
+            D2D1_COLOR_F wBg = bgCol;
+            wBg.a = (s.theme == OverlayTheme::Light ? 0.98f : 0.99f) * wpAlpha;
+            brush->SetColor(wBg);
+            g_dcTarget->FillRoundedRectangle(wRr, brush);
+
+            D2D1_COLOR_F wBd = liveAccent;
+            wBd.a = (0.42f + 0.44f * g_voiceActivity) * wpAlpha;
+            brush->SetColor(wBd);
+            g_dcTarget->DrawRoundedRectangle(wRr, brush, 1.15f);
+
+            if (g_fontMain) {
+                std::wstring wordsText = g_previewText.empty() ? L"Listening…" : TailClipText(g_previewText, 50);
+                D2D1_COLOR_F wTc = g_previewText.empty()
+                    ? D2D1::ColorF(subTextCol.r, subTextCol.g, subTextCol.b, 0.85f * wpAlpha)
+                    : D2D1::ColorF(textCol.r, textCol.g, textCol.b, wpAlpha);
+                brush->SetColor(wTc);
+                g_dcTarget->DrawText(wordsText.c_str(), static_cast<UINT32>(wordsText.size()), g_fontMain,
+                                     D2D1::RectF(wLeft + 18.0f, wTop, wLeft + wW - 18.0f, wTop + wH),
+                                     brush, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            }
+        }
+
+        // 5. Compact flat per-session input device popup menu (sits cleanly beside the square — zero overlap!).
         if (g_micDropdownProgress > 0.01f && drawPhase == EnginePhase::Listening) {
             g_dcTarget->SetTransform(D2D1::Matrix3x2F::Scale(totalScale, totalScale));
             float dm = EaseOutCubic(std::clamp(g_micDropdownProgress, 0.0f, 1.0f));
@@ -1996,14 +2352,17 @@ void RenderOverlay() {
             size_t totalRows = 1 + std::min<size_t>(g_inputDevices.size(), 6);
             float rowH = 24.0f;
             float padV = 5.0f;
-            float menuW = 192.0f;
+            float menuW = 190.0f;
             float menuH = static_cast<float>(totalRows) * rowH + padV * 2.0f;
-            float menuGap = 7.0f;
+            float menuGap = 10.0f;
             float menuSlide = (1.0f - dm) * 6.0f;
 
-            float mRight = std::min(kCanvasLogW - 6.0f, right);
-            float mLeft = std::max(6.0f, mRight - menuW);
-            float mTop = isBottom ? (top - menuGap - menuH + menuSlide) : (bottom + menuGap - menuSlide);
+            // Open beside the top-left mic button (left side of square; right fallback if near edge).
+            float mLeft = left - menuGap - menuW + menuSlide;
+            if (mLeft < 6.0f) mLeft = right + menuGap - menuSlide;
+            if (mLeft + menuW > kCanvasLogW - 6.0f) mLeft = kCanvasLogW - 6.0f - menuW;
+            float mRight = mLeft + menuW;
+            float mTop = std::clamp(top + (pillH - menuH) * 0.5f, 8.0f, kCanvasLogH - 8.0f - menuH);
             float mBottom = mTop + menuH;
 
             D2D1_RECT_F mRc = D2D1::RectF(mLeft, mTop, mRight, mBottom);
@@ -2011,12 +2370,12 @@ void RenderOverlay() {
             D2D1_ROUNDED_RECT mRr = D2D1::RoundedRect(mRc, 12.0f, 12.0f);
 
             D2D1_COLOR_F mBg = bgCol;
-            mBg.a = (s.theme == OverlayTheme::Light ? 0.98f : 0.97f) * dmAlpha;
+            mBg.a = (s.theme == OverlayTheme::Light ? 0.98f : 0.99f) * dmAlpha;
             brush->SetColor(mBg);
             g_dcTarget->FillRoundedRectangle(mRr, brush);
 
             D2D1_COLOR_F mBd = liveAccent;
-            mBd.a = (s.theme == OverlayTheme::Light ? 0.36f : 0.40f) * dmAlpha;
+            mBd.a = (s.theme == OverlayTheme::Light ? 0.36f : 0.44f) * dmAlpha;
             brush->SetColor(mBd);
             g_dcTarget->DrawRoundedRectangle(mRr, brush, 1.1f);
 
@@ -2094,10 +2453,16 @@ void ShowOverlay(bool visible) {
         g_micDropdownOpen = false;
         g_micDropdownOpenAtomic.store(false);
         g_micChipHovered = false;
+        g_closeBtnHovered = false;
+        g_wordsBtnHovered = false;
         g_dropdownHoveredItem = -1;
     }
     if (visible && !IsWindowVisible(hwnd)) {
-        // Snap initial geometry to the circle size of the target phase so first frame blooms smoothly.
+        // Always reset dragged position back to the default anchor every time the UI opens again.
+        g_dragOffX = 0;
+        g_dragOffY = 0;
+        g_isDragging = false;
+        // Snap initial geometry to the target phase so the first frame starts cleanly off-screen.
         Settings s = GetSettingsSnapshot();
         ComputeDesiredPillSize(s, g_renderPhase, g_currentWidth, g_currentHeight);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
@@ -2139,6 +2504,17 @@ void StepAnimation() {
         g_micDropdownProgress = std::max(0.0f, g_micDropdownProgress - dt / 0.14f);
     }
 
+    // Smooth Part 2 words strip expand (220ms) and collapse (160ms).
+    if (g_wordsPanelOpen && g_targetVisible > 0.5f) {
+        g_wordsPanelProgress = std::min(1.0f, g_wordsPanelProgress + dt / 0.22f);
+    } else {
+        g_wordsPanelProgress = std::max(0.0f, g_wordsPanelProgress - dt / 0.16f);
+    }
+    float targetWordsW = g_previewText.empty()
+        ? 168.0f
+        : std::clamp(80.0f + static_cast<float>(std::min<size_t>(g_previewText.size(), 50)) * 6.9f, 200.0f, 448.0f);
+    g_wordsStripWidth += (targetWordsW - g_wordsStripWidth) * (1.0f - std::exp(-16.0f * dt));
+
     Settings s = GetSettingsSnapshot();
     float wantW = 196.0f, wantH = 44.0f;
     ComputeDesiredPillSize(s, g_renderPhase, wantW, wantH);
@@ -2173,16 +2549,60 @@ void StepAnimation() {
     g_orbitPhase = std::fmod(g_orbitPhase + dt * (0.30f + orbitBoost), 1.0f);
     g_spinnerPhase += dt * 5.4f;
 
-    // 7-bar centered bell-curve voice equalizer.
-    static constexpr float kBarWeights[7] = {0.36f, 0.64f, 0.88f, 1.00f, 0.88f, 0.64f, 0.36f};
-    static constexpr float kBarFreqs[7] = {5.1f, 6.8f, 8.2f, 7.3f, 8.6f, 6.4f, 4.9f};
-    float energy = std::clamp(std::pow(g_smoothRms * 5.8f, 0.72f) + g_smoothPeak * 0.25f, 0.0f, 1.0f);
-    for (int i = 0; i < 7; ++i) {
-        float calm = 0.14f + 0.06f * (0.5f + 0.5f * std::sin(g_pulsePhase * 2.1f - i * 0.55f));
-        float wave = 0.45f + 0.55f * (0.5f + 0.5f * std::sin(g_pulsePhase * kBarFreqs[i] + i * 0.95f));
-        float target = std::clamp(calm + energy * kBarWeights[i] * wave * 0.90f, 0.13f, 1.0f);
-        float bLerp = (target > g_bars[i]) ? (1.0f - std::exp(-26.0f * dt)) : (1.0f - std::exp(-14.0f * dt));
-        g_bars[i] += (target - g_bars[i]) * bLerp;
+    // Continuous smooth rotation for the NCS circular spectrum ring (slower when quiet, faster when talking).
+    float ncsRotSpeed = 0.40f + g_voiceActivity * 0.85f;
+    g_ncsAngleRad = std::fmod(g_ncsAngleRad + dt * ncsRotSpeed, 6.283185307f);
+
+    // Update 12-band FFT -> mirrored 24 radial NCS bars + trailing liquid ring + bass core pulse!
+    float nowMs = static_cast<float>(GetTickCount64());
+    bool useLive = g_hasLiveBands && (nowMs - g_lastBandsTimeMs < 260.0f);
+    float energyFallback = std::clamp(std::pow(g_smoothRms * 5.8f, 0.72f) + g_smoothPeak * 0.25f, 0.0f, 1.0f);
+    float bassSum = 0.0f;
+    for (int i = 0; i < kNcsBars; ++i) {
+        // Classic NCS butterfly mirror symmetry: 0..11 then 11..0.
+        int b = (i < kNumFftBands) ? i : (kNcsBars - 1 - i);
+        float liveVal = 0.0f;
+        if (useLive) {
+            liveVal = std::clamp(g_rawBands[b], 0.0f, 1.0f);
+            g_rawBands[b] *= std::exp(-2.8f * dt); // gentle decay between 40 ms audio frames
+        } else {
+            float wave = 0.45f + 0.55f * (0.5f + 0.5f * std::sin(g_pulsePhase * (4.5f + b * 0.7f) + b * 0.9f));
+            liveVal = energyFallback * wave * (1.0f - (static_cast<float>(b) / kNumFftBands) * 0.35f);
+        }
+        // Subtle serene breathing crown when silent so the rotating NCS circle always feels alive.
+        float idleCrown = 0.09f + 0.07f * (0.5f + 0.5f * std::sin(g_pulsePhase * 2.2f + b * 0.75f));
+        float target = std::clamp(std::max(idleCrown, liveVal), 0.06f, 1.0f);
+        float bLerp = (target > g_ncsBars[i]) ? (1.0f - std::exp(-30.0f * dt)) : (1.0f - std::exp(-13.0f * dt));
+        float rLerp = (target > g_ncsRing[i]) ? (1.0f - std::exp(-16.0f * dt)) : (1.0f - std::exp(-5.8f * dt));
+        g_ncsBars[i] += (target - g_ncsBars[i]) * bLerp;
+        g_ncsRing[i] += (target - g_ncsRing[i]) * rLerp;
+        if (b < 3) bassSum += g_ncsBars[i];
+    }
+
+    // Bass pulse thumps the center circular ball rhythmically with low speech frequencies.
+    float targetBass = std::clamp(((bassSum / 6.0f) - 0.14f) * 1.45f + g_smoothPeak * 0.45f, 0.0f, 1.0f);
+    float bassLerp = (targetBass > g_ncsBassPulse) ? (1.0f - std::exp(-28.0f * dt)) : (1.0f - std::exp(-10.0f * dt));
+    g_ncsBassPulse += (targetBass - g_ncsBassPulse) * bassLerp;
+
+    // Spawn tiny flat micro-particles bursting outward from the NCS ring on voice transients.
+    g_particleCooldown = std::max(0.0f, g_particleCooldown - dt);
+    if (g_voiceActivity > 0.30f && g_smoothPeak > 0.07f && g_particleCooldown <= 0.0f) {
+        auto& pt = g_ncsParticles[g_nextParticleIdx];
+        g_nextParticleIdx = (g_nextParticleIdx + 1) % kNcsParticles;
+        pt.angle = g_ncsAngleRad + static_cast<float>(g_nextParticleIdx * 2.39996f); // golden-angle spread
+        pt.radius = 23.0f + g_ncsBassPulse * 3.5f;
+        pt.life = 1.0f;
+        pt.speed = 24.0f + g_smoothPeak * 28.0f;
+        pt.size = 1.6f + std::clamp(g_smoothPeak * 1.4f, 0.0f, 0.8f);
+        g_particleCooldown = 0.065f;
+    }
+    for (int i = 0; i < kNcsParticles; ++i) {
+        auto& pt = g_ncsParticles[i];
+        if (pt.life > 0.0f) {
+            pt.radius += pt.speed * dt;
+            pt.angle += dt * 0.35f;
+            pt.life = std::max(0.0f, pt.life - dt * 1.55f);
+        }
     }
 
     if (g_targetVisible <= 0.0f && g_visProgress <= 0.001f) {
@@ -2247,19 +2667,157 @@ void SendLoadCommand(const Settings& s) {
     SendEngineCmd(cmd);
 }
 
+void CancelBootstrapDownload() {
+    std::lock_guard<std::mutex> lock(g_bootstrapProcMutex);
+    if (g_bootstrapCurlProc) {
+        TerminateProcess(g_bootstrapCurlProc, 1);
+    }
+}
+
+void JoinBootstrapThread() {
+    CancelBootstrapDownload();
+    if (g_bootstrapThread.joinable()) {
+        g_bootstrapThread.join();
+    }
+    g_bootstrapping.store(false);
+}
+
+bool DownloadFileViaCurl(const std::wstring& url, const std::wstring& destPath, DWORD uiTid) {
+    std::wstring curlExe = ExpandEnvPath(L"%SystemRoot%\\System32\\curl.exe");
+    if (!PathFileExistsW(curlExe.c_str())) curlExe = L"curl.exe";
+
+    DeleteFileW(destPath.c_str());
+    std::wstring cmdLine =
+        L"\"" + curlExe + L"\" -sSLf --retry 2 --retry-delay 1 --connect-timeout 15 -o \"" +
+        destPath + L"\" \"" + url + L"\"";
+    std::vector<wchar_t> cmdBuf(cmdLine.begin(), cmdLine.end());
+    cmdBuf.push_back(L'\0');
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi = {};
+    if (!CreateProcessW(nullptr, cmdBuf.data(), nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    {
+        std::lock_guard<std::mutex> lock(g_bootstrapProcMutex);
+        g_bootstrapCurlProc = pi.hProcess;
+    }
+
+    int lastPct = -1;
+    while (!g_shuttingDown.load()) {
+        DWORD wr = WaitForSingleObject(pi.hProcess, 120);
+        WIN32_FILE_ATTRIBUTE_DATA fad = {};
+        if (GetFileAttributesExW(destPath.c_str(), GetFileExInfoStandard, &fad)) {
+            ULONGLONG bytes = (static_cast<ULONGLONG>(fad.nFileSizeHigh) << 32) | fad.nFileSizeLow;
+            int pct = std::clamp(static_cast<int>((bytes * 96ULL) / kFallbackEngineBytes), 1, 96);
+            if (pct != lastPct && uiTid) {
+                lastPct = pct;
+                PostThreadMessageW(uiTid, WM_APP_BOOTSTRAP_PROGRESS, static_cast<WPARAM>(pct), 0);
+            }
+        }
+        if (wr == WAIT_OBJECT_0) break;
+    }
+
+    DWORD exitCode = 1;
+    if (g_shuttingDown.load()) {
+        TerminateProcess(pi.hProcess, 1);
+        WaitForSingleObject(pi.hProcess, 500);
+    } else {
+        GetExitCodeProcess(pi.hProcess, &exitCode);
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_bootstrapProcMutex);
+        g_bootstrapCurlProc = nullptr;
+    }
+    CloseHandle(pi.hProcess);
+    return (exitCode == 0) && IsValidEngineFile(destPath);
+}
+
+bool DownloadFileViaWindhawk(const std::wstring& url, const std::wstring& destPath) {
+    if (g_shuttingDown.load()) return false;
+    DeleteFileW(destPath.c_str());
+    WH_GET_URL_CONTENT_OPTIONS opts = {};
+    opts.optionsSize = sizeof(opts);
+    opts.targetFilePath = destPath.c_str();
+    const WH_URL_CONTENT* res = Wh_GetUrlContent(url.c_str(), &opts);
+    bool ok = (res != nullptr && res->statusCode >= 200 && res->statusCode < 300 && IsValidEngineFile(destPath));
+    if (res) Wh_FreeUrlContent(res);
+    return ok;
+}
+
+void StartEngineBootstrap(const Settings& s, const std::wstring& targetExe) {
+    if (g_bootstrapping.exchange(true)) return;
+    if (g_bootstrapThread.joinable()) g_bootstrapThread.join();
+
+    g_phase = EnginePhase::Downloading;
+    g_downloadPct = 0;
+    g_downloadLabel = L"Downloading engine";
+    g_overlayPersistent = true;
+    ShowOverlay(true);
+
+    DWORD uiTid = g_uiThreadId.load();
+    std::vector<std::wstring> urls;
+    if (!s.customEngineDownloadUrl.empty()) {
+        urls.push_back(s.customEngineDownloadUrl);
+    } else {
+        urls.push_back(kDefaultEngineUrlPrimary);
+        urls.push_back(kDefaultEngineUrlFallback);
+    }
+
+    g_bootstrapThread = std::thread([targetExe, urls, uiTid]() {
+        std::wstring parentDir = GetDirectoryPart(targetExe);
+        EnsureDirExists(parentDir);
+        std::wstring partPath = targetExe + L".part";
+        bool ok = false;
+        std::wstring failReason = L"Engine download failed — press Win+Alt to retry";
+
+        for (const auto& url : urls) {
+            if (g_shuttingDown.load()) break;
+            if (DownloadFileViaCurl(url, partPath, uiTid) ||
+                DownloadFileViaWindhawk(url, partPath)) {
+                ok = true;
+                break;
+            }
+            DeleteFileW(partPath.c_str());
+        }
+
+        if (ok && !g_shuttingDown.load()) {
+            MoveFileExW(partPath.c_str(), targetExe.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+            ok = IsValidEngineFile(targetExe);
+            if (!ok) failReason = L"Downloaded engine file is invalid";
+        } else {
+            DeleteFileW(partPath.c_str());
+        }
+
+        g_bootstrapping.store(false);
+        if (!g_shuttingDown.load() && uiTid) {
+            auto* errMsg = ok ? nullptr : new std::wstring(failReason);
+            if (!PostThreadMessageW(uiTid, WM_APP_BOOTSTRAP_DONE, ok ? 1 : 0,
+                                    reinterpret_cast<LPARAM>(errMsg))) {
+                delete errMsg;
+            }
+        }
+    });
+}
+
 bool StartEngineProcess() {
     StopEngineProcess();
     if (!g_engineWantRunning.load() || g_shuttingDown.load()) return false;
 
     Settings s = GetSettingsSnapshot();
     std::wstring exe = ResolveEnginePath(s);
-    if (!PathFileExistsW(exe.c_str())) {
-        g_phase = EnginePhase::Error;
-        g_errorText = L"tinyasr-engine.exe not found in %LOCALAPPDATA%\\TinyASR";
-        ShowToast(5000);
+    std::wstring modelsDir = ResolveModelsDir(s);
+    EnsureDirExists(modelsDir);
+
+    if (!IsValidEngineFile(exe)) {
+        StartEngineBootstrap(s, exe);
         return false;
     }
-    std::wstring modelsDir = ResolveModelsDir(s);
 
     SECURITY_ATTRIBUTES sa = {sizeof(sa), nullptr, TRUE};
     HANDLE stdinR = nullptr, stdinW = nullptr;
@@ -2370,7 +2928,12 @@ void StartDictation() {
     Settings s = GetSettingsSnapshot();
     if (!g_engineProc) {
         g_startAfterLoad = true;
-        StartEngineProcess();
+        if (g_bootstrapping.load()) {
+            g_overlayPersistent = true;
+            ShowOverlay(true);
+        } else {
+            StartEngineProcess();
+        }
         return;
     }
     if (!g_modelReady) {
@@ -2383,6 +2946,9 @@ void StartDictation() {
         return;
     }
 
+    g_isDragging = false;
+    g_dragOffX = 0;
+    g_dragOffY = 0;
     ResetTypingSession();
     g_hasSessionMicOverride = false;
     g_sessionMicIndex = -1;
@@ -2391,6 +2957,11 @@ void StartDictation() {
     g_micDropdownOpenAtomic.store(false);
     g_micDropdownProgress = 0.0f;
     g_rawRms = g_rawPeak = g_smoothRms = g_smoothPeak = g_voiceActivity = 0.0f;
+    g_hasLiveBands = false;
+    g_ncsBassPulse = 0.0f;
+    for (int i = 0; i < kNumFftBands; ++i) g_rawBands[i] = 0.0f;
+    for (int i = 0; i < kNcsBars; ++i) { g_ncsBars[i] = 0.08f; g_ncsRing[i] = 0.08f; }
+    for (int i = 0; i < kNcsParticles; ++i) g_ncsParticles[i].life = 0.0f;
     g_rippleProgress = 1.0f;
     g_sessionStartTick = GetTickCount();
     g_isListeningAtomic.store(true);
@@ -2433,6 +3004,9 @@ void CancelDictation() {
     if (!g_typedPartial.empty() && !AreAnyModifiersPhysicallyDown()) {
         SendBackspaces(g_typedPartial.size());
     }
+    g_isDragging = false;
+    g_dragOffX = 0;
+    g_dragOffY = 0;
     ResetTypingSession();
     g_phase = g_modelReady ? EnginePhase::Ready : EnginePhase::Loading;
     g_overlayPersistent = false;
@@ -2555,6 +3129,25 @@ void HandleEngineLine(const std::string& line) {
         else if (k == "device_id") { double d = -1; if (cur.parseNumber(d)) switchedDeviceId = static_cast<int>(d); }
         else if (k == "rms") { cur.parseNumber(rms); }
         else if (k == "peak") { cur.parseNumber(peak); }
+        else if (k == "bands") {
+            if (cur.consume('[')) {
+                int bi = 0;
+                cur.skipWs();
+                while (cur.p < cur.end && *cur.p != ']') {
+                    double d = 0.0;
+                    if (!cur.parseNumber(d)) break;
+                    if (bi < kNumFftBands) g_rawBands[bi] = std::clamp(static_cast<float>(d), 0.0f, 1.0f);
+                    ++bi;
+                    cur.skipWs();
+                    if (cur.p < cur.end && *cur.p == ',') ++cur.p;
+                }
+                cur.consume(']');
+                if (bi > 0) {
+                    g_hasLiveBands = true;
+                    g_lastBandsTimeMs = static_cast<float>(GetTickCount64());
+                }
+            }
+        }
         else if (k == "devices") {
             hasDevices = true;
             devicesList.clear();
@@ -2655,7 +3248,10 @@ void HandleEngineLine(const std::string& line) {
         g_hasSessionMicOverride = false;
         g_micDropdownOpen = false;
         g_micDropdownOpenAtomic.store(false);
-        ResetTypingSession();
+        g_isDragging = false;
+    g_dragOffX = 0;
+    g_dragOffY = 0;
+    ResetTypingSession();
         g_phase = g_modelReady ? EnginePhase::Ready : EnginePhase::Loading;
         g_overlayPersistent = false;
         ShowOverlay(false);
@@ -2717,6 +3313,8 @@ void SelectSessionMic(int devIdx) {
 
 void HandleOverlayHover(float lx, float ly) {
     bool chipHov = g_micChipVisible && PointInRectF(lx, ly, g_micChipRectLog);
+    bool closeHov = g_closeBtnVisible && PointInRectF(lx, ly, g_closeBtnRectLog);
+    bool wordsHov = g_wordsBtnVisible && PointInRectF(lx, ly, g_wordsBtnRectLog);
     int itemHov = -1;
     if (g_micDropdownOpen && g_micDropdownProgress > 0.3f) {
         for (size_t i = 0; i < g_dropdownItemRectsLog.size(); ++i) {
@@ -2726,8 +3324,11 @@ void HandleOverlayHover(float lx, float ly) {
             }
         }
     }
-    if (chipHov != g_micChipHovered || itemHov != g_dropdownHoveredItem) {
+    if (chipHov != g_micChipHovered || closeHov != g_closeBtnHovered ||
+        wordsHov != g_wordsBtnHovered || itemHov != g_dropdownHoveredItem) {
         g_micChipHovered = chipHov;
+        g_closeBtnHovered = closeHov;
+        g_wordsBtnHovered = wordsHov;
         g_dropdownHoveredItem = itemHov;
         RenderOverlay();
     }
@@ -2779,16 +3380,44 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             float lx = static_cast<float>(pt.x) / scale;
             float ly = static_cast<float>(pt.y) / scale;
             if (g_micChipVisible && PointInRectF(lx, ly, g_micChipRectLog)) return HTCLIENT;
+            if (g_closeBtnVisible && PointInRectF(lx, ly, g_closeBtnRectLog)) return HTCLIENT;
+            if (g_wordsBtnVisible && PointInRectF(lx, ly, g_wordsBtnRectLog)) return HTCLIENT;
             if (g_micDropdownOpen && g_micDropdownProgress > 0.2f && PointInRectF(lx, ly, g_dropdownRectLog)) return HTCLIENT;
+            if (g_phase == EnginePhase::Listening && PointInRectF(lx, ly, g_pillRectLog)) return HTCLIENT;
             return HTTRANSPARENT;
         }
         case WM_SETCURSOR:
             if (LOWORD(lParam) == HTCLIENT) {
-                SetCursor(LoadCursorW(nullptr, IDC_HAND));
+                if (g_isDragging) {
+                    SetCursor(LoadCursorW(nullptr, IDC_SIZEALL));
+                } else {
+                    POINT pt = {};
+                    GetCursorPos(&pt);
+                    ScreenToClient(hwnd, &pt);
+                    float scale = (g_dpiScale > 0.01f) ? g_dpiScale : 1.0f;
+                    float lx = static_cast<float>(pt.x) / scale;
+                    float ly = static_cast<float>(pt.y) / scale;
+                    bool onControl =
+                        (g_micChipVisible && PointInRectF(lx, ly, g_micChipRectLog)) ||
+                        (g_closeBtnVisible && PointInRectF(lx, ly, g_closeBtnRectLog)) ||
+                        (g_wordsBtnVisible && PointInRectF(lx, ly, g_wordsBtnRectLog)) ||
+                        (g_micDropdownOpen && g_micDropdownProgress > 0.2f && PointInRectF(lx, ly, g_dropdownRectLog));
+                    SetCursor(LoadCursorW(nullptr, onControl ? IDC_HAND : IDC_SIZEALL));
+                }
                 return TRUE;
             }
             break;
         case WM_MOUSEMOVE: {
+            if (g_isDragging) {
+                POINT cur = {};
+                GetCursorPos(&cur);
+                int dx = cur.x - g_dragStartCursor.x;
+                int dy = cur.y - g_dragStartCursor.y;
+                g_dragOffX = g_dragStartOffX + dx;
+                g_dragOffY = g_dragStartOffY + dy;
+                RenderOverlay();
+                return 0;
+            }
             if (!g_mouseTracking) {
                 TRACKMOUSEEVENT tme = {};
                 tme.cbSize = sizeof(tme);
@@ -2803,10 +3432,21 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             HandleOverlayHover(lx, ly);
             return 0;
         }
+        case WM_LBUTTONUP:
+            if (g_isDragging) {
+                g_isDragging = false;
+                ReleaseCapture();
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            g_isDragging = false;
+            return 0;
         case WM_MOUSELEAVE:
             g_mouseTracking = false;
-            if (g_micChipHovered || g_dropdownHoveredItem != -1) {
+            if (g_micChipHovered || g_closeBtnHovered || g_wordsBtnHovered || g_dropdownHoveredItem != -1) {
                 g_micChipHovered = false;
+                g_closeBtnHovered = false;
+                g_wordsBtnHovered = false;
                 g_dropdownHoveredItem = -1;
                 RenderOverlay();
             }
@@ -2815,6 +3455,16 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
             float scale = (g_dpiScale > 0.01f) ? g_dpiScale : 1.0f;
             float lx = static_cast<float>(static_cast<short>(LOWORD(lParam))) / scale;
             float ly = static_cast<float>(static_cast<short>(HIWORD(lParam))) / scale;
+            if (g_closeBtnVisible && PointInRectF(lx, ly, g_closeBtnRectLog)) {
+                // Close button behaves identically to pressing the toggle shortcut.
+                ToggleDictation();
+                return 0;
+            }
+            if (g_wordsBtnVisible && PointInRectF(lx, ly, g_wordsBtnRectLog)) {
+                g_wordsPanelOpen = !g_wordsPanelOpen;
+                StartAnimTimer();
+                return 0;
+            }
             if (g_micChipVisible && PointInRectF(lx, ly, g_micChipRectLog)) {
                 g_micDropdownOpen = !g_micDropdownOpen;
                 g_micDropdownOpenAtomic.store(g_micDropdownOpen);
@@ -2836,6 +3486,16 @@ LRESULT CALLBACK OverlayWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
                 g_micDropdownOpen = false;
                 g_micDropdownOpenAtomic.store(false);
                 StartAnimTimer();
+                return 0;
+            }
+            // Start smooth drag when grabbing anywhere on the square card background (no focus stolen!).
+            if (g_phase == EnginePhase::Listening && PointInRectF(lx, ly, g_pillRectLog)) {
+                g_isDragging = true;
+                GetCursorPos(&g_dragStartCursor);
+                g_dragStartOffX = g_dragOffX;
+                g_dragStartOffY = g_dragOffY;
+                SetCapture(hwnd);
+                return 0;
             }
             return 0;
         }
@@ -2933,6 +3593,31 @@ void UiThreadMain() {
                 case WM_APP_MASK_KEYS:
                     SendMenuMaskKey();
                     continue;
+                case WM_APP_BOOTSTRAP_PROGRESS:
+                    g_phase = EnginePhase::Downloading;
+                    g_downloadLabel = L"Downloading engine";
+                    g_downloadPct = std::clamp(static_cast<int>(msg.wParam), 0, 99);
+                    g_overlayPersistent = true;
+                    ShowOverlay(true);
+                    continue;
+                case WM_APP_BOOTSTRAP_DONE: {
+                    auto* errMsg = reinterpret_cast<std::wstring*>(msg.lParam);
+                    if (msg.wParam == 1) {
+                        g_downloadPct = 100;
+                        g_downloadLabel = L"Starting engine";
+                        StartEngineProcess();
+                    } else {
+                        g_phase = EnginePhase::Error;
+                        g_errorText = (errMsg && !errMsg->empty())
+                            ? *errMsg
+                            : L"Engine download failed — press Win+Alt to retry";
+                        g_startAfterLoad = false;
+                        g_overlayPersistent = false;
+                        ShowToast(5000);
+                    }
+                    delete errMsg;
+                    continue;
+                }
                 case WM_APP_SETTINGS_CHANGED:
                     ApplyReloadedSettings();
                     continue;
@@ -2953,6 +3638,7 @@ void UiThreadMain() {
         UnhookWindowsHookEx(g_kbHook);
         g_kbHook = nullptr;
     }
+    JoinBootstrapThread();
     StopEngineProcess();
     ReleaseD2DResources();
     UnregisterClassW(kOverlayClassName, g_hInst);

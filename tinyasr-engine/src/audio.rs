@@ -11,6 +11,8 @@ use std::thread::{self, JoinHandle};
 
 pub const SAMPLE_RATE: u32 = 16_000;
 pub const FRAME_SAMPLES: usize = 640; // 40 ms at 16 kHz
+pub const NUM_BANDS: usize = 12;
+const FFT_SIZE: usize = 512;
 const NUM_BUFFERS: usize = 10; // 400 ms ring buffer
 
 pub const WAVE_MAPPER: u32 = u32::MAX;
@@ -98,6 +100,94 @@ pub struct AudioFrame {
     pub samples: Vec<f32>,
     pub rms: f32,
     pub peak: f32,
+    pub bands: [f32; NUM_BANDS],
+}
+
+/// Tiny zero-dependency radix-2 Cooley-Tukey FFT producing 12 log-spaced speech bands (85 Hz - 7.2 kHz).
+fn compute_spectrum_bands(samples: &[f32]) -> [f32; NUM_BANDS] {
+    let mut bands = [0.0f32; NUM_BANDS];
+    if samples.len() < 32 {
+        return bands;
+    }
+
+    let mut re = [0.0f32; FFT_SIZE];
+    let mut im = [0.0f32; FFT_SIZE];
+    let n_copy = samples.len().min(FFT_SIZE);
+    let start = samples.len() - n_copy;
+    let denom = (n_copy.saturating_sub(1)).max(1) as f32;
+    for i in 0..n_copy {
+        // Hann window minimizes spectral leakage.
+        let w = 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / denom).cos();
+        re[i] = samples[start + i] * w;
+    }
+
+    // Bit-reversal permutation.
+    let mut j = 0usize;
+    for i in 1..FFT_SIZE {
+        let mut bit = FFT_SIZE >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+        }
+    }
+
+    // Iterative butterfly stages.
+    let mut len = 2usize;
+    while len <= FFT_SIZE {
+        let ang = -std::f32::consts::TAU / len as f32;
+        let wlen_re = ang.cos();
+        let wlen_im = ang.sin();
+        let half = len >> 1;
+        let mut i = 0usize;
+        while i < FFT_SIZE {
+            let mut wr = 1.0f32;
+            let mut wi = 0.0f32;
+            for k in 0..half {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half] * wr - im[i + k + half] * wi;
+                let v_im = re[i + k + half] * wi + im[i + k + half] * wr;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half] = u_re - v_re;
+                im[i + k + half] = u_im - v_im;
+                let nwr = wr * wlen_re - wi * wlen_im;
+                wi = wr * wlen_im + wi * wlen_re;
+                wr = nwr;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
+
+    // Log-spaced frequency bin edges covering speech pitch, formants, and consonants.
+    static EDGES_HZ: [f32; NUM_BANDS + 1] = [
+        85.0, 140.0, 220.0, 340.0, 500.0, 740.0, 1080.0, 1550.0, 2200.0, 3100.0, 4400.0, 5800.0, 7200.0,
+    ];
+    let bin_hz = SAMPLE_RATE as f32 / FFT_SIZE as f32;
+    let max_bin = FFT_SIZE / 2;
+
+    for b in 0..NUM_BANDS {
+        let lo = (EDGES_HZ[b] / bin_hz).floor() as usize;
+        let hi = ((EDGES_HZ[b + 1] / bin_hz).ceil() as usize).max(lo + 1).min(max_bin);
+        let lo = lo.max(1).min(max_bin - 1);
+        let mut sum = 0.0f32;
+        let mut cnt = 0usize;
+        for k in lo..hi {
+            sum += (re[k] * re[k] + im[k] * im[k]).sqrt();
+            cnt += 1;
+        }
+        let mag = if cnt > 0 { sum / cnt as f32 } else { 0.0 };
+        // Mild high-frequency tilt + log-like dynamic compression for lively balanced NCS bars.
+        let tilt = 1.0 + (b as f32 / NUM_BANDS as f32) * 1.45;
+        let scaled = (mag * tilt * 0.24).clamp(0.0, 10.0);
+        bands[b] = (scaled.ln_1p() / 1.45).clamp(0.0, 1.0);
+    }
+    bands
 }
 
 /// Wrapper so we can signal the capture event on stop without violating Send/Sync rules.
@@ -285,7 +375,8 @@ fn capture_loop(hwi: HWAVEIN, event: HANDLE, stop_flag: Arc<AtomicBool>, tx: Sen
             samples.push(s);
         }
         let rms = (sum_sq / n_samples as f32).sqrt();
-        tx.send(AudioFrame { samples, rms, peak }).is_ok()
+        let bands = compute_spectrum_bands(&samples);
+        tx.send(AudioFrame { samples, rms, peak, bands }).is_ok()
     };
 
     while !stop_flag.load(Ordering::Acquire) {

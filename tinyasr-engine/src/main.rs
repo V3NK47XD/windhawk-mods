@@ -296,6 +296,24 @@ fn gunzip_file(src_gz: &Path, dst: &Path) -> Result<u64, String> {
     Ok(bytes)
 }
 
+fn is_valid_vad_file(path: &Path) -> bool {
+    fs::metadata(path).map(|m| m.len() >= 100_000).unwrap_or(false)
+}
+
+fn is_valid_tzf_file(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if meta.len() < 1_000_000 {
+        return false;
+    }
+    let Ok(mut f) = File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 3];
+    f.read_exact(&mut magic).is_ok() && &magic == b"TZF"
+}
+
 fn download_and_extract(
     models_dir: &Path,
     model_id: &str,
@@ -309,8 +327,9 @@ fn download_and_extract(
 
     let (asr_path, vad_path) = model_paths(models_dir, model_id);
 
-    // 1. Download Silero VAD if missing (~1.9 MiB gzipped)
-    if !vad_path.exists() || fs::metadata(&vad_path).map(|m| m.len()).unwrap_or(0) < 100_000 {
+    // 1. Download Silero VAD if missing or corrupt (~1.9 MiB gzipped)
+    if !is_valid_vad_file(&vad_path) {
+        let _ = fs::remove_file(&vad_path);
         let vad_gz = models_dir.join(VAD_GZ);
         let hf_url = format!("{HF_BASE_URL}/{VAD_GZ}");
         let gh_url = format!("{GH_BASE_URL}/{VAD_GZ}");
@@ -323,8 +342,9 @@ fn download_and_extract(
         let _ = fs::remove_file(&vad_gz);
     }
 
-    // 2. Download ASR model if missing (~30-39 MiB gzipped)
-    if !asr_path.exists() || fs::metadata(&asr_path).map(|m| m.len()).unwrap_or(0) < 1_000_000 {
+    // 2. Download ASR model if missing or corrupt (~30-39 MiB gzipped)
+    if !is_valid_tzf_file(&asr_path) {
+        let _ = fs::remove_file(&asr_path);
         let asr_gz_name = format!("{model_id}.tzf.gz");
         let asr_gz = models_dir.join(&asr_gz_name);
         let hf_url = format!("{HF_BASE_URL}/{asr_gz_name}");
@@ -696,7 +716,8 @@ fn serve_loop(models_dir: &Path) {
                 }
 
                 let (asr_path, vad_path) = model_paths(models_dir, &model_id);
-                if !asr_path.exists() || !vad_path.exists() {
+                let mut downloaded_now = false;
+                if !is_valid_tzf_file(&asr_path) || !is_valid_vad_file(&vad_path) {
                     if auto_download {
                         emit_status("downloading", &model_id);
                         if let Err(e) =
@@ -706,6 +727,7 @@ fn serve_loop(models_dir: &Path) {
                             emit_status("error", &e);
                             return true;
                         }
+                        downloaded_now = true;
                     } else {
                         emit_error(&format!("Model {model_id} is not downloaded yet"));
                         return true;
@@ -714,7 +736,23 @@ fn serve_loop(models_dir: &Path) {
 
                 emit_status("loading", &model_id);
                 let t0 = Instant::now();
-                match load_models_from_disk(models_dir, &model_id, threads) {
+                let mut load_res = load_models_from_disk(models_dir, &model_id, threads);
+                // If an existing local file was corrupted, auto-heal once by deleting and re-downloading.
+                if load_res.is_err() && auto_download && !downloaded_now {
+                    let _ = fs::remove_file(&asr_path);
+                    let _ = fs::remove_file(&vad_path);
+                    emit_status("downloading", &model_id);
+                    if let Err(e) =
+                        download_and_extract(models_dir, &model_id, &emit_download_progress)
+                    {
+                        emit_error(&e);
+                        emit_status("error", &e);
+                        return true;
+                    }
+                    emit_status("loading", &model_id);
+                    load_res = load_models_from_disk(models_dir, &model_id, threads);
+                }
+                match load_res {
                     Ok((m, langs)) => {
                         // Replace previous leaked &'static Models cleanly.
                         if let Some(old) = loaded_models.take() {
@@ -872,8 +910,17 @@ fn serve_loop(models_dir: &Path) {
                     let now = Instant::now();
                     if now.duration_since(act.last_level_emit) >= Duration::from_millis(16) {
                         act.last_level_emit = now;
+                        let mut b_json = String::with_capacity(96);
+                        b_json.push('[');
+                        for (bi, &v) in frame.bands.iter().enumerate() {
+                            if bi > 0 {
+                                b_json.push(',');
+                            }
+                            b_json.push_str(&format!("{v:.3}"));
+                        }
+                        b_json.push(']');
                         emit(&format!(
-                            "{{\"type\":\"level\",\"rms\":{:.4},\"peak\":{:.4}}}",
+                            "{{\"type\":\"level\",\"rms\":{:.4},\"peak\":{:.4},\"bands\":{b_json}}}",
                             frame.rms, frame.peak
                         ));
                     }
